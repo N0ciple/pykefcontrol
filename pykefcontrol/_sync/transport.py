@@ -143,6 +143,21 @@ class SyncTransport:
                 self._https_confirmed = True
                 self._use(self._https_base)
 
+    def _switch_to_https(self) -> bool:
+        """Probe HTTPS again after plain HTTP was refused; ``True`` if it is now in use."""
+        with self._lock:
+            if not self._https_confirmed:  # else another task did it meanwhile
+                probe = _protocol.get_data(const.PROBE_PATH)
+                try:
+                    # Full timeout: a slow answer may be why the first probe failed.
+                    self._send_raw(self._https_base, probe, timeout=self.timeout)
+                except KefConnectionError as err:
+                    _LOGGER.debug("%s: HTTPS still unavailable (%s)", self.host, err)
+                    return False
+                self._https_confirmed = True
+            self._use(self._https_base)
+            return True
+
     # --- requests ----------------------------------------------------------------
 
     def _send_raw(
@@ -234,6 +249,17 @@ class SyncTransport:
                 self._provisioned = False  # the speaker may have forgotten our user
             self.invalidate()
             raise
+        if (
+            response.status == 401
+            and self.mode is TransportMode.AUTO
+            and base == self._http_base
+            and request.method == "POST"
+        ):
+            # Recent firmware refuses writes over plain HTTP. The request was not
+            # applied, so it is safe to send it again (signed) over HTTPS.
+            _LOGGER.debug("%s: 401 over HTTP, trying HTTPS", self.host)
+            if self._switch_to_https():
+                return self.request(request)
         if response.status >= 400:
             message = _protocol.error_message(response.body)
             raise KefApiError(response.status, message, path=request.path)
