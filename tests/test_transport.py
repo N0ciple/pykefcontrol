@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ssl
 from typing import Any
 
@@ -9,6 +10,7 @@ import pytest
 
 from pykefcontrol import (
     Credentials,
+    KefApiError,
     KefAsyncClient,
     KefAuthError,
     KefClient,
@@ -88,6 +90,77 @@ def test_auto_reprobes_https_when_http_choice_is_stale(
         https.start()
         c.get_volume()
         assert c.is_secure is True
+
+
+def _refuse_http_posts(fake: FakeSpeaker, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Recent firmware: reads work on port 80, writes get a 401."""
+    handle = fake.handle
+
+    def refusing(rec: Any) -> tuple[int, Any]:
+        if rec.scheme == "http" and rec.method == "POST":
+            return 401, b'{"error":{"name":"error","message":"Forbidden"}}'
+        return handle(rec)
+
+    monkeypatch.setattr(fake, "handle", refusing)
+
+
+def test_auto_switches_to_https_when_http_write_is_refused(
+    auto_speaker: FakeSpeaker, ssl_context: ssl.SSLContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _refuse_http_posts(auto_speaker, monkeypatch)
+    https = next(listener for listener in auto_speaker.listeners if listener.scheme == "https")
+    https.stop()
+    with client_for(auto_speaker, ssl_context, https_port=https.port) as c:
+        assert c.get_volume() == 30
+        assert c.is_secure is False
+        https.start()
+        c.set_volume(12)
+        assert c.is_secure is True
+        assert c.get_volume() == 12
+    assert len(auto_speaker.posts("http")) == 1
+    assert auto_speaker.posts("https")[-1].auth_ok
+
+
+def test_refused_http_write_raises_when_https_is_unavailable(
+    speaker: FakeSpeaker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _refuse_http_posts(speaker, monkeypatch)
+    with client_for(speaker, https_port=free_port()) as c:
+        with pytest.raises(KefApiError, match="Forbidden") as err:
+            c.set_volume(12)
+        assert err.value.status == 401
+        assert c.is_secure is False
+        assert c.get_volume() == 30  # reads still work
+    assert len(speaker.posts("http")) == 1
+
+
+def test_http_mode_does_not_switch_to_https_on_401(
+    auto_speaker: FakeSpeaker, ssl_context: ssl.SSLContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _refuse_http_posts(auto_speaker, monkeypatch)
+    with client_for(auto_speaker, ssl_context, transport="http") as c:
+        with pytest.raises(KefApiError):
+            c.set_volume(12)
+    assert {r.scheme for r in auto_speaker.requests} == {"http"}
+
+
+async def test_async_auto_switches_to_https_when_http_write_is_refused(
+    auto_speaker: FakeSpeaker, ssl_context: ssl.SSLContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _refuse_http_posts(auto_speaker, monkeypatch)
+    https = next(listener for listener in auto_speaker.listeners if listener.scheme == "https")
+    https.stop()
+    async with KefAsyncClient(
+        auto_speaker.host,
+        ssl_context=ssl_context,
+        http_port=auto_speaker.http_port,
+        https_port=https.port,
+    ) as c:
+        assert await c.get_volume() == 30
+        https.start()
+        await asyncio.gather(c.set_volume(12), c.set_volume(12))
+        assert c.is_secure is True
+    assert auto_speaker.posts("https")[-1].auth_ok
 
 
 def test_https_never_falls_back_to_http_once_confirmed(

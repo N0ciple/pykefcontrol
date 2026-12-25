@@ -3,6 +3,14 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.2] - Unreleased
+
+### Fixed
+
+- Writes no longer keep failing with `HTTP 401 Forbidden` when the first HTTPS probe failed (slow speaker,
+  for example) and the client fell back to plain HTTP. In `auto` mode, a refused write now probes HTTPS again
+  immediately and is sent again, signed, if HTTPS answers.
+
 ## [1.0.1] - 2026-11-11
 
 ### Fixed
